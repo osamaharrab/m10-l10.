@@ -35,6 +35,8 @@ from .models import (
 )
 import spacy
 from .nlp import extract_entities
+from neo4j import GraphDatabase
+from .kg import UnsupportedQueryError, wrap_kg_query
 
 
 @asynccontextmanager
@@ -46,7 +48,13 @@ async def lifespan(app: FastAPI):
     flan-t5-base generator. Stash each on `app.state` so `Depends()`
     helpers can resolve them.
     """
+    
+    app.state.neo4j_driver = GraphDatabase.driver(
+        os.getenv("NEO4J_URI", "bolt://localhost:7687"),
+        auth=(os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD" , "password"))
+    )
     app.state.nlp = spacy.load("en_core_web_sm")
+   
     yield
     driver = getattr(app.state, "neo4j_driver", None)
     if driver is not None:
@@ -79,13 +87,18 @@ def kg_query(req, session=Depends(get_session)):
     Returns KGResponse(cypher=..., rows=[r.data() for r in session.run(...)], count=len(rows)).
     UnsupportedQueryError → HTTPException(422, detail=UnsupportedQueryDetail(...).model_dump()).
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the W9B mapper via the helper in kg.py,
-    #       execute the cypher in a Neo4j session, materialize the rows,
-    #       and return the typed response. Convert UnsupportedQueryError
-    #       to a structured 422.
-    raise NotImplementedError
-
+    try:
+        cypher, params = wrap_kg_query(req.question)
+    except UnsupportedQueryError as e:
+        supported_patterns =  geatattr(e, "supported_patterns", [])
+        detail = UnsupportedQueryDetail(
+            reason="unsupported_question",
+            supported_patterns=supported_patterns,
+        )
+        raise HTTPException(status_code=422, detail=detail.model_dump())    
+    results = session.run(cypher, params)
+    rows = [record.data() for record in results]
+    return KGResponse(cypher=cypher, rows=rows, count=len(rows))    
 
 @app.post("/rag/answer")
 def rag_answer(
