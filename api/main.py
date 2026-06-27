@@ -14,6 +14,7 @@ Discipline gates the autograder enforces:
   within 2 seconds; failure → 503.
 - `/healthz` does NOT touch Neo4j or Weaviate.
 """
+
 import os
 from contextlib import asynccontextmanager
 
@@ -32,6 +33,8 @@ from .models import (
     RAGResponse,
     UnsupportedQueryDetail,
 )
+import spacy
+from .nlp import extract_entities
 
 
 @asynccontextmanager
@@ -43,45 +46,31 @@ async def lifespan(app: FastAPI):
     flan-t5-base generator. Stash each on `app.state` so `Depends()`
     helpers can resolve them.
     """
-    # TODO: construct the five resources once and stash each on
-    #       `app.state` (see deps.py for the attribute names the
-    #       autograder pins):
-    #         - Neo4j Bolt driver — read the URI + credentials from
-    #           os.environ.
-    #         - Weaviate client — read WEAVIATE_URL from os.environ.
-    #         - spaCy pipeline — the `en_core_web_sm` model installed by
-    #           the Lab Dockerfile.
-    #         - flan-t5-base generator — load via the vendored helper in
-    #           `.m8_rag` (do NOT modify the m8_rag package).
-    #         - sentence-transformers embedder — load the same model
-    #           the seed used (`sentence-transformers/all-MiniLM-L6-v2`).
-    #           Required for the query-side embedding `/rag/answer`
-    #           needs to do, since the Weaviate class is
-    #           `vectorizer=none`.
-    # Then `yield` (so request handling can proceed), and on shutdown
-    # close the Neo4j driver.
+    app.state.nlp = spacy.load("en_core_web_sm")
     yield
+    driver = getattr(app.state, "neo4j_driver", None)
+    if driver is not None:
+        driver.close()
 
 
 app = FastAPI(title="M10 Recipe Service", lifespan=lifespan)
 
-# TODO: register CORSMiddleware so the Next.js frontend can call the
-#       API from the browser. Allow the origin set by the WEB_ORIGIN
-#       env var (with a sensible localhost default for `npm run dev`).
-#       See the Reading's CORS section for the middleware arguments.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.getenv("WEB_ORIGIN", "http://localhost:3000")],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
-
-@app.post("/extract")
-def extract(req, nlp=Depends(get_nlp)):
+@app.post("/extract", response_model=ExtractResponse)
+def extract(req: ExtractRequest, nlp=Depends(get_nlp)) -> ExtractResponse:
     """Run spaCy NER on the input text; return entities ordered by `start`.
 
     Returns ExtractResponse with entities sorted by `start` ascending.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run NER via the helper in nlp.py, and return the
-    #       typed response.
-    raise NotImplementedError
-
+    entities = extract_entities(req.text, nlp)
+    return ExtractResponse(entities=entities)
 
 @app.post("/kg/query")
 def kg_query(req, session=Depends(get_session)):
@@ -99,7 +88,12 @@ def kg_query(req, session=Depends(get_session)):
 
 
 @app.post("/rag/answer")
-def rag_answer(req, weaviate_client=Depends(get_weaviate), generator=Depends(get_generator), embedder=Depends(get_embedder)):
+def rag_answer(
+    req,
+    weaviate_client=Depends(get_weaviate),
+    generator=Depends(get_generator),
+    embedder=Depends(get_embedder),
+):
     """Retrieve → assemble → generate → cite → grounding check.
 
     Returns RAGResponse with citations populated when a grounded answer
@@ -113,12 +107,10 @@ def rag_answer(req, weaviate_client=Depends(get_weaviate), generator=Depends(get
     raise NotImplementedError
 
 
-@app.get("/healthz")
-def healthz():
+@app.get("/healthz" , response_model=HealthResponse)
+def healthz() -> HealthResponse:
     """Liveness probe. Must NOT touch Neo4j or Weaviate."""
-    # TODO: wire response_model on the decorator and return the typed
-    #       liveness response.
-    raise NotImplementedError
+    return HealthResponse(status="ok")
 
 
 @app.get("/readyz")
