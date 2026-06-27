@@ -15,14 +15,27 @@ Discipline gates the autograder enforces:
 - `/healthz` does NOT touch Neo4j or Weaviate.
 """
 import os
+import time
 from contextlib import asynccontextmanager
+
+if os.environ.get("ALLOW_MODEL_DOWNLOADS") != "1":
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from neo4j import GraphDatabase
+import spacy
+import weaviate
+from passlib.context import CryptContext
+from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer
 
+from .auth import create_access_token, verify_admin_jwt, verify_api_key_or_jwt
 from .deps import get_embedder, get_generator, get_nlp, get_session, get_weaviate
+from .kg import UnsupportedQueryError, wrap_kg_query
+from .m8_rag.generator import load_generator
 from .models import (
-    Entity,
     ExtractRequest,
     ExtractResponse,
     HealthResponse,
@@ -30,8 +43,71 @@ from .models import (
     KGResponse,
     RAGRequest,
     RAGResponse,
+    ReadyDetail,
     UnsupportedQueryDetail,
 )
+from .nlp import extract_entities
+from .rag import compose_rag
+from .settings import Settings
+from .w9b_mapper.shapes import SUPPORTED_PATTERNS
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+
+
+class _UnavailableResource:
+    def __init__(self, name: str, exc: Exception) -> None:
+        self.unavailable_reason = f"{name} unavailable: {exc}"
+
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+DEV_USERS = {
+    "admin": {
+        "username": "admin",
+        "hashed_password": "$2b$12$Wf5xFJ/zbi9pViD/cdVc.OOHoSbmaT2Z1ysCZMIL85n5g5iRj.wWW",
+    },
+}
+
+
+def _build_resource(name: str, factory, *, offline_hf: bool = False):
+    prior_transformers_offline = os.environ.get("TRANSFORMERS_OFFLINE")
+    prior_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+    if offline_hf and os.environ.get("ALLOW_MODEL_DOWNLOADS") != "1":
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        return factory()
+    except Exception as exc:
+        return _UnavailableResource(name, exc)
+    finally:
+        if offline_hf and os.environ.get("ALLOW_MODEL_DOWNLOADS") != "1":
+            if prior_transformers_offline is None:
+                os.environ.pop("TRANSFORMERS_OFFLINE", None)
+            else:
+                os.environ["TRANSFORMERS_OFFLINE"] = prior_transformers_offline
+            if prior_hf_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prior_hf_offline
+
+
+def _verify_password(plain_password: str, hashed_password: str) -> bool:
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except (TypeError, ValueError):
+        import bcrypt
+
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"),
+            hashed_password.encode("utf-8"),
+        )
 
 
 @asynccontextmanager
@@ -43,93 +119,152 @@ async def lifespan(app: FastAPI):
     flan-t5-base generator. Stash each on `app.state` so `Depends()`
     helpers can resolve them.
     """
-    # TODO: construct the five resources once and stash each on
-    #       `app.state` (see deps.py for the attribute names the
-    #       autograder pins):
-    #         - Neo4j Bolt driver — read the URI + credentials from
-    #           os.environ.
-    #         - Weaviate client — read WEAVIATE_URL from os.environ.
-    #         - spaCy pipeline — the `en_core_web_sm` model installed by
-    #           the Lab Dockerfile.
-    #         - flan-t5-base generator — load via the vendored helper in
-    #           `.m8_rag` (do NOT modify the m8_rag package).
-    #         - sentence-transformers embedder — load the same model
-    #           the seed used (`sentence-transformers/all-MiniLM-L6-v2`).
-    #           Required for the query-side embedding `/rag/answer`
-    #           needs to do, since the Weaviate class is
-    #           `vectorizer=none`.
-    # Then `yield` (so request handling can proceed), and on shutdown
-    # close the Neo4j driver.
+    settings = Settings()
+    app.state.settings = settings
+    app.state.neo4j_driver = _build_resource(
+        "neo4j",
+        lambda: GraphDatabase.driver(
+            settings.neo4j_uri,
+            auth=(settings.neo4j_user, settings.neo4j_password),
+        ),
+    )
+    app.state.weaviate_client = _build_resource(
+        "weaviate",
+        lambda: weaviate.Client(settings.weaviate_url),
+    )
+    app.state.nlp = _build_resource("spacy", lambda: spacy.load("en_core_web_sm"))
+    app.state.generator = _build_resource("generator", load_generator, offline_hf=True)
+    app.state.embedder = _build_resource(
+        "embedder",
+        lambda: SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2"),
+        offline_hf=True,
+    )
     yield
+    close = getattr(app.state.neo4j_driver, "close", None)
+    if close:
+        close()
 
 
 app = FastAPI(title="M10 Recipe Service", lifespan=lifespan)
 
-# TODO: register CORSMiddleware so the Next.js frontend can call the
-#       API from the browser. Allow the origin set by the WEB_ORIGIN
-#       env var (with a sensible localhost default for `npm run dev`).
-#       See the Reading's CORS section for the middleware arguments.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[os.environ.get("WEB_ORIGIN", "http://localhost:3000")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-@app.post("/extract")
-def extract(req, nlp=Depends(get_nlp)):
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(req: LoginRequest):
+    user = DEV_USERS.get(req.username)
+    if not user or not _verify_password(req.password, user["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = create_access_token(subject=user["username"])
+    return TokenResponse(access_token=token, token_type="bearer")
+
+
+@app.post("/extract", response_model=ExtractResponse)
+async def extract(
+    req: ExtractRequest,
+    _auth=Depends(verify_api_key_or_jwt),
+    nlp=Depends(get_nlp),
+):
     """Run spaCy NER on the input text; return entities ordered by `start`.
 
     Returns ExtractResponse with entities sorted by `start` ascending.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run NER via the helper in nlp.py, and return the
-    #       typed response.
-    raise NotImplementedError
+    return ExtractResponse(entities=extract_entities(req.text, nlp))
 
 
-@app.post("/kg/query")
-def kg_query(req, session=Depends(get_session)):
+@app.post("/kg/query", response_model=KGResponse)
+async def kg_query(
+    req: KGRequest,
+    _auth=Depends(verify_api_key_or_jwt),
+    session=Depends(get_session),
+):
     """Run the W9B mapper and execute the resulting Cypher.
 
     Returns KGResponse(cypher=..., rows=[r.data() for r in session.run(...)], count=len(rows)).
     UnsupportedQueryError → HTTPException(422, detail=UnsupportedQueryDetail(...).model_dump()).
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the W9B mapper via the helper in kg.py,
-    #       execute the cypher in a Neo4j session, materialize the rows,
-    #       and return the typed response. Convert UnsupportedQueryError
-    #       to a structured 422.
-    raise NotImplementedError
+    try:
+        cypher, params = wrap_kg_query(req.question)
+    except UnsupportedQueryError:
+        detail = UnsupportedQueryDetail(
+            reason="unsupported_question",
+            supported_patterns=list(SUPPORTED_PATTERNS),
+        )
+        raise HTTPException(status_code=422, detail=detail.model_dump()) from None
+
+    rows = [record.data() for record in session.run(cypher, **params)]
+    return KGResponse(cypher=cypher, rows=rows, count=len(rows))
 
 
-@app.post("/rag/answer")
-def rag_answer(req, weaviate_client=Depends(get_weaviate), generator=Depends(get_generator), embedder=Depends(get_embedder)):
+@app.post("/rag/answer", response_model=RAGResponse)
+async def rag_answer(
+    req: RAGRequest,
+    _auth=Depends(verify_api_key_or_jwt),
+    weaviate_client=Depends(get_weaviate),
+    generator=Depends(get_generator),
+    embedder=Depends(get_embedder),
+):
     """Retrieve → assemble → generate → cite → grounding check.
 
     Returns RAGResponse with citations populated when a grounded answer
     is available, or the SENTINEL with empty citations when retrieval
     or citation extraction fails.
     """
-    # TODO: type-annotate the request body, wire response_model on the
-    #       decorator, run the RAG composition via the helper in rag.py
-    #       (passing the injected weaviate client and generator), and
-    #       return the typed response.
-    raise NotImplementedError
+    result = compose_rag(
+        req.question,
+        embedder=embedder,
+        weaviate_client=weaviate_client,
+        generator=generator,
+        k=req.k,
+    )
+    return RAGResponse(**result)
 
 
-@app.get("/healthz")
-def healthz():
+@app.get("/admin/echo")
+async def admin_echo(payload=Depends(verify_admin_jwt)):
+    return payload
+
+
+@app.get("/healthz", response_model=HealthResponse)
+async def healthz():
     """Liveness probe. Must NOT touch Neo4j or Weaviate."""
-    # TODO: wire response_model on the decorator and return the typed
-    #       liveness response.
-    raise NotImplementedError
+    return HealthResponse(status="ok")
 
 
 @app.get("/readyz")
-def readyz(session=Depends(get_session), weaviate_client=Depends(get_weaviate)):
+async def readyz(session=Depends(get_session), weaviate_client=Depends(get_weaviate)):
     """Readiness probe.
 
     Returns 200 only if `RETURN 1` against Neo4j AND `client.is_ready()`
     against Weaviate both succeed within 2 seconds. Otherwise 503 with
     structured detail naming which backend failed.
     """
-    # TODO: probe both backends within the 2-second budget, populate
-    #       the readiness detail, and raise an HTTP error with the
-    #       readiness detail if either probe fails.
-    raise NotImplementedError
+    deadline = time.monotonic() + 2.0
+    neo4j_status = "ok"
+    weaviate_status = "ok"
+
+    try:
+        session.run("RETURN 1").single()
+        if time.monotonic() > deadline:
+            neo4j_status = "timeout"
+    except Exception as exc:
+        neo4j_status = f"error: {exc}"
+
+    try:
+        if time.monotonic() > deadline:
+            weaviate_status = "timeout"
+        elif not weaviate_client.is_ready():
+            weaviate_status = "not ready"
+    except Exception as exc:
+        weaviate_status = f"error: {exc}"
+
+    detail = ReadyDetail(neo4j=neo4j_status, weaviate=weaviate_status)
+    if neo4j_status != "ok" or weaviate_status != "ok":
+        raise HTTPException(status_code=503, detail=detail.model_dump())
+    return detail
